@@ -25,6 +25,13 @@
 //        [--state-ref FILE] [--out DIR] [--browser BIN] [--gl-flags FLAGS] [--timeout S] [--no-build]
 //   node test/gl/unkernel-check.mjs --drm [--wayland] [--resize WxH] [--eager | --fail [--glfail module]] ...
 //
+// --wayland (with --drm) also runs weston-simple-egl and weston-subsurfaces
+// through the guest's wland relay. It checks EGL window swaps, Wayland globals,
+// virtio-gpu DMA-BUF resolution and wl_subcompositor. It uses a separate
+// prepared disk (`gl/debian-wayland-gl.img`) with Weston and wayland-utils.
+// Isolated run (skips the other --drm benchmarks):
+//   node test/gl/unkernel-check.mjs --drm --wayland --skip a,b,c,d,e,g,h,m,t,r
+//
 // --drm checks the virtio-gpu path instead (drm-page.js): a kernel with
 // kwvirtio (--kernel, default $KW_BUILD/bundle/unkernel.wasm) and
 // createKernel({ gl: true, gpu: true }), and in the guest, with no GL
