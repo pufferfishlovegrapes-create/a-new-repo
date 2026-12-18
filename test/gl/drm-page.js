@@ -98,6 +98,165 @@ function summary(data) {
 const virglFetches = () => performance.getEntriesByType("resource").filter((e) => /virgl[^/]*\.(mjs|wasm)/.test(e.name))
 	.map((e) => ({ file: e.name.split("/").pop(), startS: Number((e.startTime / 1000).toFixed(2)), endS: Number((e.responseEnd / 1000).toFixed(2)), startMs: e.startTime }));
 
+
+/**
+ * End-to-end Wayland EGL + subsurface smoke test.
+ * Runs Weston demo clients through the guest wland relay. This exercises
+ * wl_egl_window/eglCreateWindowSurface, DMA-BUF presentation, and
+ * wl_subcompositor without launching Roblox or changing its runtime.
+ */
+async function waylandEglStep(vm, result) {
+	const out = (result.wayland = {
+		errors: [], gpuCommits: 0, gpuResolved: 0, gpuNulls: 0, shmOpens: 0, commits: 0,
+	});
+	if (!vm.vsock || !vm.shm || !vm.gl?.gpu) throw new Error("Wayland EGL test needs vsock, shm and virtio-gpu GL");
+	const W = await import("/wland/headless.mjs");
+	const listener = vm.vsock.listen(1023);
+	const link = {
+		[Symbol.asyncIterator]: () => ({
+			next: async () => {
+				const c = await listener.accept();
+				return c ? { value: c, done: false } : { value: undefined, done: true };
+			},
+		}),
+		close: () => listener.close(),
+	};
+	const buffers = {
+		async open(handle) {
+			if (handle.kind !== "kwshm") throw new Error("unexpected wland buffer handle: " + handle.kind);
+			const f = await vm.shm.openId(handle.id);
+			if (f.size !== handle.size) {
+				void f.close();
+				throw new Error("kwshm export " + handle.id + ": " + f.size + " bytes, relay says " + handle.size);
+			}
+			out.shmOpens++;
+			return f;
+		},
+		close(f) { void f.close(); },
+		view(f, offset, length) {
+			if (!f.inPlace) return null;
+			try { return f.views(offset, length); }
+			catch (e) { if (e && e.code === "EAGAIN") return null; throw e; }
+		},
+		read(f, offset, dst) {
+			if (f.inPlace) {
+				try { f.readSync(offset, dst.length, dst); return; }
+				catch (e) { if (!e || e.code !== "EAGAIN") throw e; }
+			}
+			return f.read(offset, dst.length).then((bytes) => dst.set(bytes));
+		},
+		readv(f, reads) {
+			if (f.inPlace) {
+				try {
+					for (const r of reads) f.readSync(r.offset, r.dst.length, r.dst);
+					return;
+				} catch (e) { if (!e || e.code !== "EAGAIN") throw e; }
+			}
+			return Promise.all(reads.map(async (r) => r.dst.set(await f.read(r.offset, r.dst.length))));
+		},
+	};
+	const toRgba = (bitmap) => {
+		if (!bitmap) { out.gpuNulls++; return null; }
+		const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+		const ctx = canvas.getContext("2d", { willReadFrequently: true });
+		if (!ctx) { bitmap.close?.(); throw new Error("OffscreenCanvas 2D context unavailable"); }
+		ctx.drawImage(bitmap, 0, 0);
+		const pixels = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
+		const image = { width: bitmap.width, height: bitmap.height, data: new Uint8Array(pixels.data) };
+		bitmap.close?.();
+		out.gpuResolved++;
+		return image;
+	};
+	const gpu = {
+		resolve(ref) {
+			out.gpuCommits++;
+			if (ref.offset !== 0) { out.gpuNulls++; return null; }
+			const bitmap = vm.gl.gpu.image(ref.resource, {
+				width: ref.width,
+				height: ref.height,
+				opaque: ref.format === 0x34325258 || ref.format === 0x34324258,
+				flipY: (ref.flags & 1) !== 0,
+			});
+			return bitmap && typeof bitmap.then === "function" ? bitmap.then(toRgba) : toRgba(bitmap);
+		},
+	};
+	const headless = await W.createHeadless({
+		link, buffers, gpu, width: 1280, height: 720, frameInterval: 16,
+		onEvent(ev) {
+			if (ev.type === "commit") out.commits++;
+			else if (ev.type === "error" && out.errors.length < 20) out.errors.push(ev.detail);
+		},
+	});
+	const sample = (samples) => {
+		const win = headless.windows()[0];
+		if (win) {
+			const img = headless.surfacePixels(win.conn, win.surface);
+			if (img) samples.push(summary(img.data));
+		}
+	};
+	const runDemo = async (name, binary, seconds) => {
+		const samples = [];
+		let peakWindows = 0, peakSubSurfaceCount = 0, peakSurfaces = 0;
+		const logPath = "/tmp/kw-wayland-" + name + ".log";
+		const cmd = "/usr/lib/kw/bin/wland sh -c 'timeout " + seconds + " /usr/bin/" + binary + " > " + logPath + " 2>&1'";
+		let settled = false;
+		const proc = vm.exec("bash", ["-c", cmd], { user: "user", timeout: (seconds + 30) * 1000 })
+			.then((r) => { settled = true; return r; }, (e) => { settled = true; throw e; });
+		const end = Date.now() + (seconds + 5) * 1000;
+		while (!settled && Date.now() < end) {
+			sample(samples);
+			const surfaces = headless.surfaces();
+			peakWindows = Math.max(peakWindows, headless.windows().length);
+			peakSurfaces = Math.max(peakSurfaces, surfaces.length);
+			peakSubSurfaceCount = Math.max(peakSubSurfaceCount, surfaces.filter((s) => s.role === W.ROLE_SUBSURFACE).length);
+			await sleep(100);
+		}
+		const r = await proc;
+		sample(samples);
+		const log = await vm.exec("cat", [logPath], { user: "root" });
+		return {
+			exitCode: r.exitCode,
+			signal: r.signal,
+			log: log.stdout,
+			samples,
+			peakWindows,
+			peakSurfaces,
+			peakSubSurfaceCount,
+		};
+	};
+	try {
+		const relay = await vm.exec("sh", ["-c", "/usr/lib/kw/wlandr --version 2>&1 || true"], { user: "user" });
+		out.relayVersion = relay.stdout.trim();
+		out.simpleEgl = await runDemo("simple-egl", "weston-simple-egl", 12);
+		const wi = await vm.exec("bash", ["-c", "/usr/lib/kw/bin/wland /usr/bin/wayland-info 2>&1"], { user: "user", timeout: 30000 });
+		out.waylandInfo = wi.stdout + wi.stderr;
+		out.globals = {
+			compositor: out.waylandInfo.includes("wl_compositor"),
+			subcompositor: out.waylandInfo.includes("wl_subcompositor"),
+			linuxDmabuf: out.waylandInfo.includes("zwp_linux_dmabuf_v1"),
+		};
+		out.subsurfaces = await runDemo("subsurfaces", "weston-subsurfaces", 8);
+		const animatedFrames = new Set(out.simpleEgl.samples.map((s) => s.checksum)).size;
+		out.ok = (out.simpleEgl.exitCode === 0 || out.simpleEgl.exitCode === 124) &&
+			out.simpleEgl.peakWindows > 0 &&
+			out.simpleEgl.samples.some((s) => s.colours > 16) && animatedFrames > 1 &&
+			out.gpuCommits > 0 && out.gpuResolved > 0 &&
+			out.globals.compositor && out.globals.subcompositor && out.globals.linuxDmabuf &&
+			(out.subsurfaces.exitCode === 0 || out.subsurfaces.exitCode === 124) &&
+			out.subsurfaces.peakSubSurfaceCount > 0;
+	} finally {
+		headless.dispose();
+		listener.close();
+	}
+	log("Wayland EGL: " + JSON.stringify({
+		ok: out.ok,
+		globals: out.globals,
+		gpuResolved: out.gpuResolved + "/" + out.gpuCommits,
+		simpleEglSamples: out.simpleEgl?.samples?.length,
+		subSurfaces: out.subsurfaces?.peakSubSurfaceCount,
+	}));
+}
+
 async function main() {
 	const result = { size, scenes, steps: {}, frames: [] };
 	const glOpt = q.get("glfail") === "module" ? { module: new URL("/dist/no-such-virgl.mjs", location.href).href }
@@ -111,6 +270,7 @@ async function main() {
 		disks: [{ kind: "http", url: "/img/debian-gl.img", ...(q.has("snap") ? { persist: "kwtest-drm-snapshot" } : {}) }],
 		gl: glOpt,
 		gpu: true,
+		...(q.has("wayland") ? { shm: true } : {}),
 		display: { width: W, height: H, dpi: 96 },
 		worker: q.has("worker"),
 		memoryMiB: 1024,
@@ -151,6 +311,8 @@ async function main() {
 		result.steps[name] = s;
 		return s;
 	};
+
+	if (q.has("wayland")) await waylandEglStep(vm, result);
 
 	// the test programs, in /tmp
 	for (const name of ["kwgl-state", "prime", "kms-dumb", "kms-hotplug", "window-image", "int-attrib", "msaa", "feedback"]) {
