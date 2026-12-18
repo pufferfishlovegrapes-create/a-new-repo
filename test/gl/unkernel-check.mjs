@@ -23,7 +23,7 @@
 //
 //   node test/gl/unkernel-check.mjs [--worker] [--size WxH] [--scenes LIST] [--skip a,b,c]
 //        [--state-ref FILE] [--out DIR] [--browser BIN] [--gl-flags FLAGS] [--timeout S] [--no-build]
-//   node test/gl/unkernel-check.mjs --drm [--resize WxH] [--eager | --fail [--glfail module]] ...
+//   node test/gl/unkernel-check.mjs --drm [--wayland] [--resize WxH] [--eager | --fail [--glfail module]] ...
 //
 // --drm checks the virtio-gpu path instead (drm-page.js): a kernel with
 // kwvirtio (--kernel, default $KW_BUILD/bundle/unkernel.wasm) and
@@ -147,8 +147,13 @@ const browser = opt("--browser", process.env.CHROMIUM || "chromium-headless");
 const out = resolve(opt("--out", "") || mkdtempSync("/tmp/kwgl."));
 mkdirSync(out, { recursive: true });
 const drm = has("--drm");
+const wayland = has("--wayland");
+if (wayland && !drm) {
+	console.error("--wayland requires --drm (the virtio-gpu EGL path)");
+	process.exit(2);
+}
 const kernelFile = resolve(opt("--kernel", join(build, "bundle/unkernel.wasm")));
-const disk = join(build, "gl/debian-gl.img");
+const disk = join(build, wayland ? "gl/debian-wayland-gl.img" : "gl/debian-gl.img");
 const distro = join(build, "distro/debian.erofs");
 const stateBin = join(build, "gl/kwgl-state-aarch64");
 const primeBin = join(out, "prime");
@@ -254,7 +259,7 @@ const server = createServer(async (req, res) => {
 		if (p.endsWith(".mjs")) await new Promise((r) => setTimeout(r, Number(opt("--gl-delay", "0")) * 1000));
 		return sendFile(req, res, join(root, "dist", p.slice(6)), types[p.slice(p.lastIndexOf("."))]);
 	}
-	for (const [prefix, dir] of [["/dist/", join(root, "dist")], ["/test/", here]]) {
+	for (const [prefix, dir] of [["/dist/", join(root, "dist")], ["/test/", here], ["/wland/", join(root, "web/node_modules/wland/dist")]]) {
 		if (!p.startsWith(prefix)) continue;
 		const rel = normalize(p.slice(prefix.length));
 		if (rel.startsWith("..") || !existsSync(join(dir, rel))) break;
@@ -270,6 +275,7 @@ for (const k of ["size", "resize", "scenes", "skip", "cmd", "glfail"]) if (opt(`
 if (has("--eager")) query.set("eager", "1");
 if (has("--snapshot")) query.set("snap", "1");
 if (has("--lose")) query.set("lose", "1");
+if (wayland) query.set("wayland", "1");
 if (opt("--gl-delay")) query.set("glmodule", "/slow/virgl.mjs");
 if (has("--fail")) {
 	query.set("fail", "1");
@@ -364,6 +370,14 @@ if (res.steps.state) {
 /** The --drm steps (drm-page.js). */
 function judgeDrm(res) {
 	console.log(`renderer: ${res.renderer ?? `none (gl.ready rejected: ${res.readyError})`} (booted ${res.bootS} s, gl ready ${res.readyS} s after the page started; option ${JSON.stringify(res.glOption)})`);
+	if (res.wayland) {
+		const w = res.wayland;
+		report("Wayland EGL window surface", !!w.ok, `globals ${JSON.stringify(w.globals)}, windows ${w.simpleEgl?.peakWindows}, animated frames ${new Set((w.simpleEgl?.samples || []).map((s) => s.checksum)).size}, GPU buffers ${w.gpuResolved}/${w.gpuCommits}`);
+		report("Wayland subsurfaces", (w.subsurfaces?.peakSubSurfaceCount || 0) > 0, `${w.subsurfaces?.peakSubSurfaceCount || 0} wl_subsurface objects observed; client exit ${w.subsurfaces?.exitCode}`);
+		if (w.simpleEgl?.log) console.log(`--- weston-simple-egl:\n${w.simpleEgl.log.trim()}`);
+		if (w.subsurfaces?.log) console.log(`--- weston-subsurfaces:\n${w.subsurfaces.log.trim()}`);
+		if (w.waylandInfo) console.log(`--- wayland-info globals:\n${w.waylandInfo.trim()}`);
+	}
 	const st = res.status, first = res.fetches?.[0];
 	console.log(`renderer status: at boot ${res.statusAtBoot?.state}, at gl.ready ${res.statusAtReady?.state}, at the end ${st?.state}` +
 		`${st?.startedAt != null ? `; load started ${(st.startedAt / 1000).toFixed(2)} s after the page started, took ${(st.loadMs / 1000).toFixed(2)} s` : ""}` +
