@@ -14,7 +14,7 @@ download() {
 }
 if [[ ! -s dist/web.mjs || ! -s dist/virgl.wasm || ! -s "$build/bundle/unkernel.wasm" ]]; then
     download "$release/unkernel.tgz" 8d080d9446794c444e5a86704781d23e7ce33638c795d2293338a728977a91c3
-    tar xzf "$tmp/download" -C "$tmp" package/dist
+    tar xzf "$tmp/download" -C "$tmp"
     if [[ ! -s dist/web.mjs || ! -s dist/virgl.wasm ]]; then
         mkdir -p dist
         cp -R "$tmp/package/dist/." dist/
