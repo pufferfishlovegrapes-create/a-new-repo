@@ -292,8 +292,11 @@ function sendFile(req, res, file, type) {
 const previewHost = live && process.env.CODEX_PREVIEW_HOST;
 const port = has("--port") ? Number(opt("--port")) : previewHost ? 3000 : 0;
 if (has("--port") && (!Number.isInteger(port) || port < 1 || port > 65535)) throw new Error("--port requires 1 through 65535");
+const acceptsHost = host => host === `127.0.0.1:${server.address().port}` ||
+	(live && host === `localhost:${server.address().port}`) || (previewHost && host === previewHost);
 const server = createServer(async (req, res) => {
-	if ((req.headers.host !== "127.0.0.1:" + server.address().port && req.headers.host !== previewHost) ||
+	res.setHeader("X-Cordial-Launcher", "1");
+	if (!acceptsHost(req.headers.host) ||
 		(req.method === "POST" && req.headers.origin !== "http://" + req.headers.host)) {
 		res.writeHead(403).end();
 		return;
@@ -358,7 +361,7 @@ if (network) {
 	});
 	server.on("upgrade", (req, socket, head) => {
 		const host = previewHost || "127.0.0.1:" + server.address().port;
-		if (req.url !== "/wisp/" || req.headers.host !== host || req.headers.origin !== (previewHost ? "https://" : "http://") + host) {
+		if (req.url !== "/wisp/" || !acceptsHost(req.headers.host) || req.headers.origin !== (previewHost ? "https://" : "http://") + host) {
 			socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
 			return;
 		}
