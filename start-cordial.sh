@@ -3,8 +3,7 @@
 # Copyright (C) 2026 web-luix-thing contributors
 set -euo pipefail
 cd "$(dirname "$0")"
-export CORDIAL_APK=${CORDIAL_APK:-$PWD/base.apk}
-[[ -f "$CORDIAL_APK" ]] || { echo "Place your x86-64 compatible Roblox APK at $PWD/base.apk or set CORDIAL_APK." >&2; exit 1; }
+if [[ -z ${CORDIAL_APK:-} && -f base.apk ]]; then export CORDIAL_APK="$PWD/base.apk"; fi
 export CORDIAL_BOX64=${CORDIAL_BOX64:-${KW_BUILD:-$PWD/vendor/build}/gl/cordial-box64}
 bash .devcontainer/prepare-cordial.sh
 port=${PORT:-8080}

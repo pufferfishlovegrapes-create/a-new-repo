@@ -452,9 +452,34 @@ async function main() {
 		vmOpts.kernel = await response.arrayBuffer();
 	}
 	if (q.has("play")) {
-		const response = await fetch("/img/client.apk");
-		if (!response.ok) throw new Error("APK download: " + response.status);
-		vmOpts.mounts = { "/mnt/cordial": { fs: { "base.apk": new Uint8Array(await response.arrayBuffer()) }, readOnly: true } };
+		let source;
+		if (q.has("pickApk")) {
+			const label = document.createElement("label");
+			label.textContent = "Choose your x86-64 Roblox APK to start Cordial ";
+			const input = document.createElement("input");
+			input.type = "file";
+			input.accept = ".apk";
+			label.append(input);
+			document.body.prepend(label);
+			source = await new Promise(resolve => {
+				input.onchange = () => {
+					const file = input.files[0];
+					if (!file) return;
+					if (!file.size || file.size > 1024 ** 3) {
+						log("Choose a nonempty APK up to 1 GiB.");
+						input.value = "";
+						return;
+					}
+					resolve(file);
+				};
+			});
+			label.remove();
+		} else {
+			const response = await fetch("/img/client.apk");
+			if (!response.ok) throw new Error("APK download: " + response.status);
+			source = response;
+		}
+		vmOpts.mounts = { "/mnt/cordial": { fs: { "base.apk": new Uint8Array(await source.arrayBuffer()) }, readOnly: true } };
 	}
 	const vm = await createKernel(vmOpts);
 	vm.onOutput((b) => (consoleBuf += new TextDecoder().decode(b)));

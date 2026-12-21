@@ -167,7 +167,7 @@ if (live && (probe || (!has("--cordial") && !play))) {
 	console.error("--interactive requires --cordial or --cordial-play");
 	process.exit(2);
 }
-if (play && (probe || !apk || !existsSync(apk) || !statSync(apk).isFile() || statSync(apk).size > 1024 ** 3)) {
+if (play && (probe || (!apk && !live) || (apk && (!existsSync(apk) || !statSync(apk).isFile() || statSync(apk).size > 1024 ** 3)))) {
 	console.error("--cordial-play requires CORDIAL_APK pointing to a local APK up to 1 GiB and excludes --cordial-probe");
 	process.exit(2);
 }
@@ -321,7 +321,7 @@ const server = createServer(async (req, res) => {
 	}
 	if (translator && p === "/img/box64" && req.headers["sec-fetch-site"] === "same-origin")
 		return sendFile(req, res, translator, "application/octet-stream");
-	if (play && p === "/img/client.apk" && req.headers["sec-fetch-site"] === "same-origin")
+	if (play && apk && p === "/img/client.apk" && req.headers["sec-fetch-site"] === "same-origin")
 		return sendFile(req, res, apk, "application/octet-stream");
 	if (p === "/img/debian.erofs") return sendFile(req, res, distro, "application/octet-stream");
 	if (p === "/img/debian-gl.img") return sendFile(req, res, disk, "application/octet-stream");
@@ -376,6 +376,7 @@ if (chromeHardware) query.set("chromeHardware", "1");
 if (network) query.set("network", "1");
 if (translator) query.set("translator", translatorHash);
 if (live) query.set("live", "1");
+if (play && !apk) query.set("pickApk", "1");
 if (play) query.set("play", "1");
 if (probe) query.set("probe", "1");
 if (cordial) query.set("cordial", "1");
