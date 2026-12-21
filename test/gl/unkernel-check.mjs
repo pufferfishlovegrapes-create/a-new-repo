@@ -286,6 +286,8 @@ function sendFile(req, res, file, type) {
 }
 
 const previewHost = live && process.env.CODEX_PREVIEW_HOST;
+const port = has("--port") ? Number(opt("--port")) : previewHost ? 3000 : 0;
+if (has("--port") && (!Number.isInteger(port) || port < 1 || port > 65535)) throw new Error("--port requires 1 through 65535");
 const server = createServer(async (req, res) => {
 	if ((req.headers.host !== "127.0.0.1:" + server.address().port && req.headers.host !== previewHost) ||
 		(req.method === "POST" && req.headers.origin !== "http://" + req.headers.host)) {
@@ -359,7 +361,7 @@ if (network) {
 		wisp.routeRequest(req, socket, head);
 	});
 }
-await new Promise((r) => server.listen(previewHost ? 3000 : 0, previewHost ? "0.0.0.0" : "127.0.0.1", r));
+await new Promise((r) => server.listen(port, previewHost ? "0.0.0.0" : "127.0.0.1", r));
 const query = new URLSearchParams();
 if (has("--worker")) query.set("worker", "1");
 for (const k of ["size", "resize", "scenes", "skip", "cmd", "glfail"]) if (opt(`--${k}`)) query.set(k, opt(`--${k}`));

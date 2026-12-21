@@ -158,7 +158,7 @@ test/gl/build-cordial-box64.sh
 node test/gl/cordial-dladdr.mjs
 node test/gl/unkernel-check.mjs --drm --cordial-play --no-build --out "$runs/patched"
 node test/gl/unkernel-check.mjs --drm --cordial-play --cordial-net --no-build --out "$runs/online"
-node test/gl/unkernel-check.mjs --drm --cordial-play --cordial-net --no-build --interactive
+node test/gl/unkernel-check.mjs --drm --cordial-play --cordial-net --no-build --interactive --port 8080
 ```
 
 Cordial's HostLib::defines in crates/cordial-runtime/src/symtab.rs checks
