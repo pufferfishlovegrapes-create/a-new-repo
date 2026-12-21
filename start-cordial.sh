@@ -10,6 +10,11 @@ if [[ ! -f "$CORDIAL_BOX64" ]]; then
     mkdir -p "$(dirname "$CORDIAL_BOX64")"
     test/gl/build-cordial-box64.sh --install-to "$CORDIAL_BOX64"
 fi
+build_dir=${KW_BUILD:-$PWD/vendor/build}
+if [[ ! -s "$build_dir/distro/debian.erofs" ]]; then
+    echo "Building the Debian guest image for Cordial..."
+    KW_DISTRO_FORMATS=erofs KW_DISTRO_OUT="$build_dir/distro" ./guest/build.sh distro debian
+fi
 if [[ -n "${CODESPACE_NAME:-}" ]]; then
     export CODEX_PREVIEW_HOST="$CODESPACE_NAME-8080.${GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN:-app.github.dev}"
 fi
