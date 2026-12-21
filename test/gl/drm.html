@@ -3,6 +3,15 @@
 <!-- Copyright (C) 2026 Pooya Parsa <pooya@pi0.io> -->
 <meta charset="utf-8">
 <title>unkernel virtio-gpu GL check</title>
+<style>
+body:has(#desktop) { margin:0; background:#101721; color:#d9e6f4; font:14px system-ui }
+#desktop { position:relative; overflow:hidden; width:100vw; height:calc(100dvh - 90px); background:#233549 }
+body:has(#desktop) header { height:52px; display:flex; align-items:center; gap:24px; padding:0 18px }
+#audio { margin-left:auto; background:#234d72; color:white; border:0; padding:8px 14px; border-radius:6px; cursor:pointer }
+#details { padding:8px 18px }
+#details summary { cursor:pointer }
+#details pre { white-space:pre-wrap; overflow-wrap:anywhere }
+</style>
 <canvas id="fb" width="640" height="480" style="border: 1px solid #888"></canvas>
 <pre id="log"></pre>
 <script type="module" src="./drm-page.js"></script>

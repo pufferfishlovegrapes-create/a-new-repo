@@ -18,9 +18,14 @@
 // sees without a renderer, and a dumb-buffer KMS client). The result has
 // the renderer's status (vm.gl.status) at boot, at gl.ready and at the end,
 // and when the page fetched virgl.mjs and virgl.wasm (resource timing).
-import { createKernel } from "/dist/web.mjs";
+import { createKernel, createAudioOut } from "/dist/web.mjs";
 
 const q = new URLSearchParams(location.search);
+if (q.has("live")) {
+	document.title = "Cordial · Unkernel";
+	document.body.innerHTML = `<header><strong>Cordial</strong><span id="status">Booting Debian…</span><button id="audio">Enable audio</button></header>
+		<main id="desktop"></main><details id="details"><summary>Session log</summary><pre id="log"></pre></details>`;
+}
 const skip = new Set((q.get("skip") || "").split(",").filter(Boolean));
 const size = q.get("size") || "640x480";
 const [W, H] = size.split("x").map(Number);
@@ -30,7 +35,7 @@ const t0 = performance.now();
 performance.setResourceTimingBufferSize(1 << 20);
 const secs = () => ((performance.now() - t0) / 1000).toFixed(1);
 
-const post = (path, body) => fetch(path, { method: "POST", body }).catch(() => {});
+const post = (path, body) => q.has("live") ? Promise.resolve() : fetch(path, { method: "POST", body }).catch(() => {});
 function log(s) {
 	const line = `[${secs()}] ${s}`;
 	document.getElementById("log").append(line + "\n");
@@ -99,18 +104,25 @@ const virglFetches = () => performance.getEntriesByType("resource").filter((e) =
 	.map((e) => ({ file: e.name.split("/").pop(), startS: Number((e.startTime / 1000).toFixed(2)), endS: Number((e.responseEnd / 1000).toFixed(2)), startMs: e.startTime }));
 
 
-/**
- * End-to-end Wayland EGL + subsurface smoke test.
- * Runs Weston demo clients through the guest wland relay. This exercises
- * wl_egl_window/eglCreateWindowSurface, DMA-BUF presentation, and
- * wl_subcompositor without launching Roblox or changing its runtime.
- */
+// Keep GTK on Cairo so only the game needs the GLES window path.
+function cordialCommand(trace) {
+	const play = q.has("play");
+	const options = ["GDK_BACKEND=wayland", "GSK_RENDERER=cairo", "CORDIAL_GRAPHICS=gles", "BOX64_PREFER_EMULATED=1"];
+	if (play) options.push("CORDIAL_APK=/mnt/cordial/base.apk", "CORDIAL_AUDIO_HOST=oss");
+	if (trace) {
+		options.push("BOX64_LOG=1", "BOX64_NOBANNER=0");
+		if (play) options.push("CORDIAL_COUNT_GL=1", "CORDIAL_SWAP_TIMES=1");
+		else options.push("WAYLAND_DEBUG=client");
+	}
+	return ["env", ...options, "dbus-run-session", "--", "/usr/bin/box64", "/usr/bin/cordial-shell", ...(play ? ["--play"] : [])];
+}
+
 async function waylandEglStep(vm, result) {
 	const out = (result.wayland = {
-		errors: [], gpuCommits: 0, gpuResolved: 0, gpuNulls: 0, shmOpens: 0, commits: 0,
+		errors: [], resolveMs: [], gpuCommits: 0, gpuResolved: 0, gpuNulls: 0, shmOpens: 0, commits: 0,
 	});
 	if (!vm.vsock || !vm.shm || !vm.gl?.gpu) throw new Error("Wayland EGL test needs vsock, shm and virtio-gpu GL");
-	const W = await import("/wland/headless.mjs");
+	const W = q.has("live") ? await import("/wland/client.mjs") : await import("/wland/headless.mjs");
 	const listener = vm.vsock.listen(1023);
 	const link = {
 		[Symbol.asyncIterator]: () => ({
@@ -168,18 +180,70 @@ async function waylandEglStep(vm, result) {
 		return image;
 	};
 	const gpu = {
+		release(image) { image.close?.(); },
 		resolve(ref) {
 			out.gpuCommits++;
 			if (ref.offset !== 0) { out.gpuNulls++; return null; }
+			const started = performance.now();
+			const finish = (image) => {
+				const rgba = toRgba(image);
+				if (rgba) out.resolveMs.push(performance.now() - started);
+				return rgba;
+			};
 			const bitmap = vm.gl.gpu.image(ref.resource, {
 				width: ref.width,
 				height: ref.height,
 				opaque: ref.format === 0x34325258 || ref.format === 0x34324258,
 				flipY: (ref.flags & 1) !== 0,
 			});
-			return bitmap && typeof bitmap.then === "function" ? bitmap.then(toRgba) : toRgba(bitmap);
+			if (q.has("live")) return bitmap;
+			return bitmap && typeof bitmap.then === "function" ? bitmap.then(finish) : finish(bitmap);
 		},
 	};
+	if (q.has("live")) {
+		const container = document.getElementById("desktop");
+		const label = document.getElementById("status");
+		const wl = await W.createWland({
+			container, link: W.createStreamLink(link), buffers, gpu,
+			clipboard: false, dnd: false, scale: 1,
+			onEvent(event) {
+				if (event.type === "error") log(event.detail);
+				if (event.type === "commit") {
+					container.dataset.commits = String(++out.commits);
+					const title = wl.windows()[0]?.title;
+					if (title) label.textContent = title;
+				}
+			},
+		});
+		label.textContent = q.has("play") ? "Verifying APK and starting Cordial…" : "Starting Cordial…";
+		// Stream both pipes. A long play session must not accumulate its
+		// entire log in the browser or hide the current startup stage.
+		const details = document.getElementById("details");
+		const sessionLog = document.createElement("pre");
+		details.append(sessionLog);
+		const drain = async (stream) => {
+			for await (const chunk of stream.pipeThrough(new TextDecoderStream())) {
+				const text = (sessionLog.textContent + chunk).slice(-16384);
+				sessionLog.textContent = text;
+				if (/RBXCRASH|LOAD FAILED|the game signal:/.test(text)) {
+					label.textContent = "Engine startup failed";
+					details.open = true;
+				} else if (wl.windows().length) label.textContent = wl.windows()[0].title || "Cordial";
+				else if (text.includes("JNI_OnLoad returned")) label.textContent = "Creating the game window…";
+				else if (text.includes("loading libroblox.so")) label.textContent = "Loading the Roblox engine…";
+			}
+		};
+		try {
+			const proc = await vm.spawn("/usr/lib/kw/bin/wland", cordialCommand(false), { user: "user", pty: false });
+			await proc.stdin.close();
+			const [end] = await Promise.all([proc.ended, drain(proc.stdout), drain(proc.stderr)]);
+			label.textContent = "Cordial exited (" + (end.code ?? end.signal ?? end.type) + ")";
+			details.open = true;
+		} finally {
+			wl.dispose();
+		}
+		return;
+	}
 	const headless = await W.createHeadless({
 		link, buffers, gpu, width: 1280, height: 720, frameInterval: 16,
 		onEvent(ev) {
@@ -187,25 +251,59 @@ async function waylandEglStep(vm, result) {
 			else if (ev.type === "error" && out.errors.length < 20) out.errors.push(ev.detail);
 		},
 	});
+	const canvas = document.createElement("canvas");
+	document.body.prepend(canvas);
+	const ctx = canvas.getContext("2d", { willReadFrequently: true });
 	const sample = (samples) => {
 		const win = headless.windows()[0];
 		if (win) {
 			const img = headless.surfacePixels(win.conn, win.surface);
-			if (img) samples.push(summary(img.data));
+			if (!img) return;
+			const before = performance.now();
+			const scene = headless.screenshot();
+			if (canvas.width !== scene.width) canvas.width = scene.width;
+			if (canvas.height !== scene.height) canvas.height = scene.height;
+			ctx.putImageData(new ImageData(new Uint8ClampedArray(scene.data), scene.width, scene.height), 0, 0);
+			const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
+			samples.push({ title: win.title, appId: win.appId, compositeMs: performance.now() - before, ...summary(img.data), canvas: summary(pixels.data), atMs: Math.round(performance.now()) });
 		}
 	};
 	const runDemo = async (name, binary, seconds) => {
 		const samples = [];
+		const start = performance.now(), requests = out.gpuCommits, resolved = out.gpuResolved;
+		let sent = false, png, peakChildren = 0, best = 0;
 		let peakWindows = 0, peakSubSurfaceCount = 0, peakSurfaces = 0;
 		const logPath = "/tmp/kw-wayland-" + name + ".log";
-		const cmd = "/usr/lib/kw/bin/wland sh -c 'timeout " + seconds + " /usr/bin/" + binary + " > " + logPath + " 2>&1'";
-		let settled = false;
+		const cmd = `/usr/lib/kw/bin/wland timeout -k 5 ${seconds} ${binary} >${logPath} 2>&1`;
+		let settled = false, nextProgress = start + 20000;
 		const proc = vm.exec("bash", ["-c", cmd], { user: "user", timeout: (seconds + 30) * 1000 })
 			.then((r) => { settled = true; return r; }, (e) => { settled = true; throw e; });
 		const end = Date.now() + (seconds + 5) * 1000;
 		while (!settled && Date.now() < end) {
 			sample(samples);
+			if (name === "play" && performance.now() >= nextProgress) {
+				nextProgress = performance.now() + 20000;
+				const progress = await vm.exec("sh", ["-c", "tail -c 750 " + logPath + "; ps -eo comm,etime,rss | tail -14"], { user: "user", timeout: 30000 });
+				log(progress.stdout);
+				log(`play: windows ${peakWindows}, child surfaces with pixels ${peakChildren}, GPU images ${out.gpuResolved}/${out.gpuCommits}`);
+				if (png) await post("/file/play.png", await png);
+			}
+			if (samples.length && !sent) {
+				sent = true;
+				if (name === "simple-egl") headless.press("KeyA");
+				if (name === "cordial") {
+					const win = headless.windows()[0];
+					headless.press("Tab");
+					headless.pointerMove(win.x + 100, win.y + 120);
+					headless.pointerMove(win.x + 110, win.y + 130);
+				}
+			}
+			if (samples.length && samples.at(-1).canvas.colours > best) {
+				best = samples.at(-1).canvas.colours;
+				png = new Promise((resolve) => canvas.toBlob(resolve));
+			}
 			const surfaces = headless.surfaces();
+			peakChildren = Math.max(peakChildren, surfaces.filter(s => s.role === W.ROLE_SUBSURFACE && s.width && s.height && headless.surfacePixels(s.conn, s.surface)).length);
 			peakWindows = Math.max(peakWindows, headless.windows().length);
 			peakSurfaces = Math.max(peakSurfaces, surfaces.length);
 			peakSubSurfaceCount = Math.max(peakSubSurfaceCount, surfaces.filter((s) => s.role === W.ROLE_SUBSURFACE).length);
@@ -213,11 +311,19 @@ async function waylandEglStep(vm, result) {
 		}
 		const r = await proc;
 		sample(samples);
-		const log = await vm.exec("cat", [logPath], { user: "root" });
+		if (png) await post("/file/" + name + ".png", await png);
+		const capture = await vm.exec("sh", ["-c", `head -c 4096 ${logPath}; grep -E 'Looking for /usr/bin/cordial-|Dynarec for ARM64|app ready: Startup|engine imports:|LOADED in |LOAD FAILED|GLES2 context is live|readback  |SIGSEGV' ${logPath} | head -30; grep -E 'wl_(keyboard|pointer)[@#][0-9]+[.](key|motion)[(]' ${logPath} | head -10; tail -c 131072 ${logPath}`], { user: "root" });
 		return {
 			exitCode: r.exitCode,
 			signal: r.signal,
-			log: log.stdout,
+			log: r.stdout + r.stderr + capture.stdout + capture.stderr,
+			pointerReceived: /wl_pointer[@#]\d+\.motion\(/.test(capture.stdout),
+			keyReceived: capture.stdout.split("\n").some(line => /wl_keyboard[@#]\d+\.key\(/.test(line) &&
+				line.includes(name === "cordial" ? ", 15, 1)" : ", 30, 1)")),
+			resolved: out.gpuResolved - resolved,
+			requests: out.gpuCommits - requests,
+			firstPaintMs: samples.length ? Math.round(samples[0].atMs - start) : null,
+			peakChildren,
 			samples,
 			peakWindows,
 			peakSurfaces,
@@ -227,7 +333,43 @@ async function waylandEglStep(vm, result) {
 	try {
 		const relay = await vm.exec("sh", ["-c", "/usr/lib/kw/wlandr --version 2>&1 || true"], { user: "user" });
 		out.relayVersion = relay.stdout.trim();
-		out.simpleEgl = await runDemo("simple-egl", "weston-simple-egl", 12);
+		if (q.has("cordial")) {
+			const arch = await vm.exec("sh", ["-c", `set -e
+uname -m
+dpkg-query -W box64:arm64 cordial:amd64
+test "$(od -An -tu2 -j18 -N2 /usr/bin/cordial-shell | tr -d ' ')" = 62
+/usr/bin/box64 --version`], { user: "user", timeout: 30000 });
+			out.architecture = arch.stdout + arch.stderr;
+			out.box64 = arch.exitCode === 0 && arch.stdout.includes("aarch64");
+			if (!out.box64) throw new Error("Box64 preflight failed: " + out.architecture);
+			if (q.has("probe")) {
+				const c = out.cordial = await runDemo("probe",
+					"env EGL_PLATFORM=surfaceless GDK_BACKEND=wayland GSK_RENDERER=cairo CORDIAL_GRAPHICS=gles BOX64_PREFER_EMULATED=1 BOX64_LOG=1 BOX64_NOBANNER=0 dbus-run-session -- /usr/bin/box64 /usr/bin/cordial-run --lib-dir /var/empty --gl-probe", 180);
+				out.box64 = c.log.includes("[BOX64] Looking for /usr/bin/cordial-run") && c.log.includes("Dynarec for ARM64");
+				out.ok = out.box64 && c.log.includes("GLES2 context is live:") && c.log.includes("[33, 66, 99, ff]");
+				return;
+			}
+			if (q.has("play")) {
+				const c = out.cordial = await runDemo("play",
+					cordialCommand(true).join(" "), 1200);
+				const session = await vm.exec("bash", ["-c", "find ~/.local/share/cordial ~/.cache/cordial ~/.local/state/cordial -name '*.log' -type f -exec tail -c 16384 {} + 2>/dev/null | tail -c 65536"], {user:"user"});
+				c.session = session.stdout;
+				out.box64 = c.log.includes("[BOX64] Looking for /usr/bin/cordial-shell") && c.log.includes("Dynarec for ARM64");
+				const trace = c.log + "\n" + c.session;
+				c.appReady = trace.includes("app ready: Startup");
+				c.engineLoaded = /LOADED in /.test(trace) && !/LOAD FAILED/.test(trace);
+				c.swaps = new Set(trace.match(/\[swap-trace\] enter=[^\n]+/g) ?? []).size;
+				out.ok = out.box64 && c.engineLoaded && c.swaps > 0 && c.peakChildren > 0 && c.resolved > 0 &&
+					c.samples.some(s => s.canvas.colours > 16) && c.exitCode === 124;
+				return;
+			}
+			const c = out.cordial = await runDemo("cordial",
+				cordialCommand(true).join(" "), 120);
+			out.box64 = c.log.includes("[BOX64] Looking for /usr/bin/cordial-shell") && c.log.includes("Dynarec for ARM64");
+			out.ok = out.box64 && c.exitCode === 124 && c.peakWindows > 0 && c.samples.some(s => /cordial/i.test(s.appId + s.title) && s.colours > 16 && s.canvas.colours > 16);
+			return;
+		}
+		out.simpleEgl = await runDemo("simple-egl", "env WAYLAND_DEBUG=client EGL_LOG_LEVEL=debug /usr/bin/weston-simple-egl", 30);
 		const wi = await vm.exec("bash", ["-c", "/usr/lib/kw/bin/wland /usr/bin/wayland-info 2>&1"], { user: "user", timeout: 30000 });
 		out.waylandInfo = wi.stdout + wi.stderr;
 		out.globals = {
@@ -235,15 +377,14 @@ async function waylandEglStep(vm, result) {
 			subcompositor: out.waylandInfo.includes("wl_subcompositor"),
 			linuxDmabuf: out.waylandInfo.includes("zwp_linux_dmabuf_v1"),
 		};
-		out.subsurfaces = await runDemo("subsurfaces", "weston-subsurfaces", 8);
+		out.subsurfaces = await runDemo("subsurfaces", "/usr/bin/weston-subsurfaces", 30);
 		const animatedFrames = new Set(out.simpleEgl.samples.map((s) => s.checksum)).size;
-		out.ok = (out.simpleEgl.exitCode === 0 || out.simpleEgl.exitCode === 124) &&
+		out.multiOk = [0, 124].includes(out.subsurfaces.exitCode) && out.subsurfaces.peakChildren > 0 && out.subsurfaces.peakWindows > 0;
+		out.ok = wi.exitCode === 0 && (out.simpleEgl.exitCode === 0 || out.simpleEgl.exitCode === 124) &&
 			out.simpleEgl.peakWindows > 0 &&
 			out.simpleEgl.samples.some((s) => s.colours > 16) && animatedFrames > 1 &&
-			out.gpuCommits > 0 && out.gpuResolved > 0 &&
-			out.globals.compositor && out.globals.subcompositor && out.globals.linuxDmabuf &&
-			(out.subsurfaces.exitCode === 0 || out.subsurfaces.exitCode === 124) &&
-			out.subsurfaces.peakSubSurfaceCount > 0;
+			out.simpleEgl.resolved > 0 && new Set(out.simpleEgl.samples.map(s => s.canvas.checksum)).size > 1 &&
+			out.globals.compositor && out.globals.subcompositor && out.globals.linuxDmabuf;
 	} finally {
 		headless.dispose();
 		listener.close();
@@ -258,11 +399,30 @@ async function waylandEglStep(vm, result) {
 }
 
 async function main() {
+	if (q.has("chromeHardware")) {
+		const brands = navigator.userAgentData?.brands ?? [];
+		if (!brands.some(b => b.brand === "Google Chrome")) throw new Error("Open the Cordial test in Google Chrome");
+		const gl = document.createElement("canvas").getContext("webgl2", { failIfMajorPerformanceCaveat: true });
+		const ext = gl?.getExtension("WEBGL_debug_renderer_info");
+		const renderer = ext && gl.getParameter(ext.UNMASKED_RENDERER_WEBGL);
+		if (!renderer || /swiftshader|llvmpipe|softpipe|software|lavapipe|basic render driver/i.test(renderer))
+			throw new Error("Hardware WebGL2 renderer unavailable: " + renderer);
+		log("Chrome WebGL2 renderer: " + renderer);
+		gl.getExtension("WEBGL_lose_context")?.loseContext();
+	}
 	const result = { size, scenes, steps: {}, frames: [] };
 	const glOpt = q.get("glfail") === "module" ? { module: new URL("/dist/no-such-virgl.mjs", location.href).href }
 		: q.get("glmodule") ? { module: new URL(q.get("glmodule"), location.href).href, ...(q.has("eager") ? { eager: true } : {}) }
 		: q.has("eager") ? { eager: true } : true;
 	result.glOption = glOpt;
+	let nonSilent = false;
+	const sound = q.has("cordial") ? createAudioOut({ onPlaying: playing => { if (playing) nonSilent = true; } }) : null;
+	if (q.has("live")) {
+		document.getElementById("audio").onclick = (event) => {
+			sound.resume();
+			event.currentTarget.textContent = "Audio requested";
+		};
+	}
 	const vmOpts = {
 		kernel: "/img/unkernel.wasm",
 		distro: "/img/debian.erofs",
@@ -270,15 +430,35 @@ async function main() {
 		disks: [{ kind: "http", url: "/img/debian-gl.img", ...(q.has("snap") ? { persist: "kwtest-drm-snapshot" } : {}) }],
 		gl: glOpt,
 		gpu: true,
+		...(sound ? { sound } : {}),
 		...(q.has("wayland") ? { shm: true } : {}),
 		display: { width: W, height: H, dpi: 96 },
 		worker: q.has("worker"),
-		memoryMiB: 1024,
+		memoryMiB: q.has("play") ? 2048 : 1024,
 		log,
 	};
+	if (q.has("cordial") && q.has("network")) {
+		vmOpts.net = { kind: "net", backend: { kind: "wisp", servers: [(location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/wisp/"] } };
+	}
+	// Chromium can reject the first localhost fetch before it reaches the server.
+	if (q.has("focused")) {
+		const check = () => fetch(vmOpts.kernel);
+		const response = await check().catch(async (error) => {
+			log("retrying kernel download: " + error);
+			await sleep(250);
+			return check();
+		});
+		if (!response.ok) throw new Error("kernel GET: " + response.status);
+		vmOpts.kernel = await response.arrayBuffer();
+	}
+	if (q.has("play")) {
+		const response = await fetch("/img/client.apk");
+		if (!response.ok) throw new Error("APK download: " + response.status);
+		vmOpts.mounts = { "/mnt/cordial": { fs: { "base.apk": new Uint8Array(await response.arrayBuffer()) }, readOnly: true } };
+	}
 	const vm = await createKernel(vmOpts);
 	vm.onOutput((b) => (consoleBuf += new TextDecoder().decode(b)));
-	const shown = display(vm);
+	const shown = q.has("live") ? null : display(vm);
 	log(`booted (transport ${vm.transport})`);
 	result.bootS = Number(secs());
 	result.bootMs = Math.round(performance.now() - t0);
@@ -312,7 +492,56 @@ async function main() {
 		return s;
 	};
 
+	if (q.has("cordial") && q.has("network")) {
+		const route = await run("network", "cat /proc/net/route", { user: "user" });
+		if (route.exitCode !== 0 || !/^\S+\s+00000000\s/m.test(route.stdout)) throw new Error("No guest default route");
+	}
+	if (q.has("play") && q.has("network")) {
+		const doc = await fetch("/img/enginesettings.json");
+		if (!doc.ok) throw new Error("Could not stage official client settings");
+		const cache = await run("settings", "mkdir -p ~/.cache/cordial && cat > ~/.cache/cordial/enginesettings.json && sha256sum ~/.cache/cordial/enginesettings.json",
+			{ input: new Uint8Array(await doc.arrayBuffer()), user: "user" });
+		if (cache.exitCode !== 0) throw new Error(cache.stderr);
+	}
+	if (q.has("cordial") && q.has("translator")) {
+		const digest = q.get("translator");
+		if (!/^[0-9a-f]{64}$/.test(digest) || q.has("snap")) throw new Error("Box64 override requires a digest and temporary overlay");
+		const resp = await fetch("/img/box64");
+		if (!resp.ok) throw new Error("Box64 download: " + resp.status);
+		// Use the same path for the shell, its child processes and kw-binfmt.
+		const staged = await run("translator", `set -e
+tmp=$(mktemp /usr/bin/box64.XXXXXXXX)
+cat > "$tmp"
+echo "${digest}  $tmp" | sha256sum -c -
+chmod 755 "$tmp"
+mv -f "$tmp" /usr/bin/box64
+/usr/bin/box64 --version`, { input: new Uint8Array(await resp.arrayBuffer()) });
+		if (staged.exitCode !== 0) throw new Error("Box64 install failed: " + staged.stderr);
+		result.translatorSha256 = digest;
+	}
 	if (q.has("wayland")) await waylandEglStep(vm, result);
+
+	if (q.has("live")) {
+		await sound.close();
+		await vm.stop();
+		return;
+	}
+	if (sound) {
+		// Separate from Cordial. Headless Chrome may hold PCM pending a user gesture.
+		result.launcherAudio = { nonSilent, ...sound.stats() };
+		nonSilent = false;
+		const tone = Uint8Array.from({ length: 4000 }, (_, i) => 128 + 8 * Math.sin(2 * Math.PI * 440 * i / 8000));
+		const probe = await vm.exec("sh", ["-c", "cat >/dev/dsp"], { input: tone, user: "user", timeout: 10000 });
+		result.audioProbe = { exitCode: probe.exitCode, stderr: probe.stderr, nonSilent, ...sound.stats() };
+		await sound.close();
+	}
+	if (q.has("focused")) {
+		result.gl = vm.gl?.stats;
+		result.display = { painted: shown.st.painted, glPainted: shown.st.glPainted };
+		await post("/result", JSON.stringify(result));
+		await vm.stop();
+		return;
+	}
 
 	// the test programs, in /tmp
 	for (const name of ["kwgl-state", "prime", "kms-dumb", "kms-hotplug", "window-image", "int-attrib", "msaa", "feedback"]) {
@@ -928,5 +1157,9 @@ async function windowImages(vm, shown, result, run) {
 
 main().catch(async (e) => {
 	log(`error: ${e?.stack || e}`);
+	if (q.has("live")) {
+		document.getElementById("status").textContent = "Startup failed";
+		document.getElementById("details").open = true;
+	}
 	await post("/result", JSON.stringify({ error: String(e?.stack || e) }));
 });

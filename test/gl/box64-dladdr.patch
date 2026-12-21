@@ -1,0 +1,140 @@
+SPDX-License-Identifier: MIT
+Copyright (c) 2020 ptitSeb
+Copyright (C) 2026 web-luix-thing contributors
+
+Downstream Box64 0.4.3 experiment for Unkernel. The Debian source omits
+the prebuilt bash binary. Report the owning wrapped library to dladdr
+for guest function pointers allocated in that library's bridge.
+
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1390,7 +1390,6 @@
+ if(NOT _x86 AND NOT _x86_64)
+   file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+   file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/share/box64)
+-  configure_file(${CMAKE_SOURCE_DIR}/tests/box64-bash ${CMAKE_BINARY_DIR}/bin/box64-bash COPYONLY)
+   configure_file(${CMAKE_SOURCE_DIR}/system/box64-python ${CMAKE_BINARY_DIR}/bin/box64-python COPYONLY)
+   configure_file(${CMAKE_SOURCE_DIR}/system/sitecustomize.py ${CMAKE_BINARY_DIR}/share/box64/sitecustomize.py COPYONLY)
+   file(CHMOD ${CMAKE_BINARY_DIR}/bin/box64-python
+--- a/src/include/bridge.h
++++ b/src/include/bridge.h
+@@ -9,6 +9,7 @@
+ 
+ bridge_t *NewBridge(void);
+ void FreeBridge(bridge_t** bridge);
++void* FindBridgeEntry(bridge_t* bridge, void* addr, void** base);
+ 
+ uintptr_t AddBridge(bridge_t* bridge, wrapper_t w, void* fnc, int N, const char* name);
+ uintptr_t CheckBridged(bridge_t* bridge, void* fnc);
+--- a/src/tools/bridge.c
++++ b/src/tools/bridge.c
+@@ -43,6 +43,24 @@
+     kh_bridgemap_t  *bridgemap;
+ } bridge_t;
+ 
++void* FindBridgeEntry(bridge_t* bridge, void* addr, void** base)
++{
++    if(!bridge)
++        return NULL;
++    void* entry = NULL;
++    mutex_lock(&my_context->mutex_bridge);
++    for(brick_t* b = bridge->head; b; b = b->next) {
++        uintptr_t offset = (uintptr_t)addr - (uintptr_t)b->b;
++        if(offset < b->sz * sizeof(onebridge_t)) {
++            *base = bridge->head->b;
++            entry = &b->b[offset / sizeof(onebridge_t)];
++            break;
++        }
++    }
++    mutex_unlock(&my_context->mutex_bridge);
++    return entry;
++}
++
+ brick_t* NewBrick(void* old, int is32bits)
+ {
+     brick_t* ret = (brick_t*)box_calloc(1, sizeof(brick_t));
+--- a/src/wrapped/wrappedlibdl.c
++++ b/src/wrapped/wrappedlibdl.c
+@@ -12,6 +12,7 @@
+ #include "wrapper.h"
+ #include "bridge.h"
+ #include "librarian/library_private.h"
++#include "librarian/librarian_private.h"
+ #include "emu/x64emu_private.h"
+ #include "library.h"
+ #include "librarian.h"
+@@ -525,6 +526,64 @@
+     info->dli_fname = NULL;
+     // TODO: If dli_sname points to native_name, how do I avoid data tampering during usage?
+     info->dli_sname = FindSymbolName(my_context->maplib, addr, &info->dli_saddr, NULL, &info->dli_fname, &info->dli_fbase, &lib);
++    // A wrapped dlsym result points into a bridge, outside every guest ELF.
++    if(!info->dli_fname && flags == 0) {
++        Dl_info data;
++        int object = dladdr(addr, &data) && data.dli_sname && data.dli_saddr == addr;
++        lib_t* maps[] = {my_context->maplib, my_context->local_maplib};
++        for(int m = 0; m < 2; ++m) {
++            lib_t* map = maps[m];
++            for(int n = 0; map && n < map->libsz; ++n) {
++                library_t* owner = map->libraries[n];
++                if(!owner || owner->type != LIB_WRAPPED)
++                    continue;
++                // Data exports have no trampoline. Match the exact start
++                // against a declared data symbol and verify its address.
++                if(object) {
++                    const char* name = data.dli_sname;
++                    const char* prefix = owner->w.altmy ? owner->w.altmy : "my_";
++                    if(!strncmp(name, prefix, strlen(prefix)))
++                        name += strlen(prefix);
++                    kh_datamap_t* map = owner->w.mydatamap;
++                    int custom = kh_get(datamap, map, name) != kh_end(map);
++                    map = owner->w.datamap;
++                    if((custom || kh_get(datamap, map, name) != kh_end(map)) &&
++                       dlsym(custom ? my_context->box64lib : owner->w.lib, data.dli_sname) == addr) {
++                        info->dli_sname = name;
++                        info->dli_fname = owner->name;
++                        info->dli_saddr = addr;
++                        info->dli_fbase = data.dli_fbase;
++                        return 1;
++                    }
++                }
++                void* entry = FindBridgeEntry(owner->w.bridge, addr, &info->dli_fbase);
++                if(entry) {
++                    info->dli_fname = owner->name;
++                    info->dli_sname = getBridgeName(entry);
++                    info->dli_saddr = info->dli_sname ? entry : NULL;
++                    // glibc 2.34 merged pthread and dl into libc. Box64 still
++                    // uses separate bridges. Ask the native loader who owns
++                    // this symbol, including functions with a Box64 shim.
++                    if(owner->w.lib &&
++                       (!strcmp(owner->name, "libpthread.so.0") ||
++                        !strcmp(owner->name, "libdl.so.2") ||
++                        !strcmp(owner->name, "librt.so.1"))) {
++                        void* fn = getBridgeFnc2(entry);
++                        if(!fn)
++                            fn = GetNativeFnc((uintptr_t)entry);
++                        Dl_info native;
++                        if(fn && dladdr(fn, &native) && native.dli_fname && native.dli_sname &&
++                           strncmp(native.dli_sname, "my_", 3)) {
++                            info->dli_fname = native.dli_fname;
++                            info->dli_sname = native.dli_sname;
++                            info->dli_saddr = entry;
++                        }
++                    }
++                    return 1;
++                }
++            }
++        }
++    }
+     printf_log(LOG_DEBUG, "     dladdr return saddr=%p, fname=\"%s\", sname=\"%s\"\n", info->dli_saddr, info->dli_sname?info->dli_sname:"", info->dli_fname?info->dli_fname:"");
+     if(flags==RTLD_DL_SYMENT) {
+         printf_log(LOG_INFO, "Warning, unimplement call to dladdr1 with RTLD_DL_SYMENT flags\n");
+--- a/src/wrapped/wrappedlibc_private.h
++++ b/src/wrapped/wrappedlibc_private.h
+@@ -2734,6 +2734,7 @@
+ #endif
+ 
+ GO(arc4random, uFv)
++GO(arc4random_buf, vFpL)
+ 
+ // dup of libm...
+ GOW(acos, dFd)

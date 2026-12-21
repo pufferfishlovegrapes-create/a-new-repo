@@ -30,7 +30,8 @@
 // virtio-gpu DMA-BUF resolution and wl_subcompositor. It uses a separate
 // prepared disk (`gl/debian-wayland-gl.img`) with Weston and wayland-utils.
 // Isolated run (skips the other --drm benchmarks):
-//   node test/gl/unkernel-check.mjs --drm --wayland --skip a,b,c,d,e,g,h,m,t,r
+//   node test/gl/unkernel-check.mjs --drm --wayland-only
+//   node test/gl/unkernel-check.mjs --drm --cordial  (offline x86-64 launcher via Box64, see cordial.md)
 //
 // --drm checks the virtio-gpu path instead (drm-page.js): a kernel with
 // kwvirtio (--kernel, default $KW_BUILD/bundle/unkernel.wasm) and
@@ -136,9 +137,12 @@
 // guest's writes stay in the page's memory.
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
 import { createServer } from "node:http";
 import { dirname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { zstdDecompressSync } from "node:zlib";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, "../..");
@@ -150,17 +154,64 @@ const opt = (name, dflt) => {
 };
 const has = (name) => args.includes(name);
 const timeout = Number(opt("--timeout", "3600")) * 1000;
-const browser = opt("--browser", process.env.CHROMIUM || "chromium-headless");
+const chromeHardware = args.some(a => ["--cordial", "--cordial-play", "--cordial-probe"].includes(a));
+const browser = opt("--browser", chromeHardware ? "google-chrome" : process.env.CHROMIUM || "chromium-headless");
 const out = resolve(opt("--out", "") || mkdtempSync("/tmp/kwgl."));
 mkdirSync(out, { recursive: true });
 const drm = has("--drm");
-const wayland = has("--wayland");
+const probe = has("--cordial-probe");
+const play = has("--cordial-play");
+const apk = process.env.CORDIAL_APK;
+const live = has("--interactive");
+if (live && (probe || (!has("--cordial") && !play))) {
+	console.error("--interactive requires --cordial or --cordial-play");
+	process.exit(2);
+}
+if (play && (probe || !apk || !existsSync(apk) || !statSync(apk).isFile() || statSync(apk).size > 1024 ** 3)) {
+	console.error("--cordial-play requires CORDIAL_APK pointing to a local APK up to 1 GiB and excludes --cordial-probe");
+	process.exit(2);
+}
+const cordial = probe || play || has("--cordial");
+const network = has("--cordial-net");
+if (network && !cordial) {
+	console.error("--cordial-net requires a Cordial mode");
+	process.exit(2);
+}
+// A host using a corporate HTTPS proxy can reach the public document
+// even when Wisp's direct sockets cannot. Keep Cordial's URL and bytes.
+let settings;
+if (network && play) {
+	const url = "https://clientsettingscdn.roblox.com/v2/settings-compressed/application/GoogleAndroidApp.zst";
+	const response = await fetch(url, { signal: AbortSignal.timeout(30000), redirect: "error" });
+	if (!response.ok) throw new Error("Settings CDN returned HTTP " + response.status);
+	const bytes = Buffer.from(await response.arrayBuffer());
+	const doc = bytes.readUInt32LE(0) === 0xfd2fb528 ? zstdDecompressSync(bytes, { maxOutputLength: 32 << 20 }) : bytes;
+	if (!JSON.parse(doc).applicationSettings) throw new Error("Missing settings document");
+	settings = doc;
+	console.log("Public settings from Roblox CDN", doc.length, "bytes", createHash("sha256").update(doc).digest("hex"));
+}
+const translator = cordial && process.env.CORDIAL_BOX64;
+let translatorHash;
+if (translator) {
+	if (!existsSync(translator) || !statSync(translator).isFile() || statSync(translator).size > 128 * 1024 ** 2) {
+		console.error("CORDIAL_BOX64 must point to a local ARM64 Box64 executable under 128 MiB");
+		process.exit(2);
+	}
+	const elf = readFileSync(translator);
+	if (elf.length < 64 || elf.readUInt32BE(0) !== 0x7f454c46 || elf[4] !== 2 || elf.readUInt16LE(18) !== 183) {
+		console.error("CORDIAL_BOX64 is not an ARM64 ELF executable");
+		process.exit(2);
+	}
+	translatorHash = createHash("sha256").update(elf).digest("hex");
+}
+const focused = cordial || has("--wayland-only");
+const wayland = focused || has("--wayland");
 if (wayland && !drm) {
 	console.error("--wayland requires --drm (the virtio-gpu EGL path)");
 	process.exit(2);
 }
 const kernelFile = resolve(opt("--kernel", join(build, "bundle/unkernel.wasm")));
-const disk = join(build, wayland ? "gl/debian-wayland-gl.img" : "gl/debian-gl.img");
+const disk = join(build, cordial ? "gl/debian-cordial-box64-0.35.1.img" : wayland ? "gl/debian-wayland-gl.img" : "gl/debian-gl.img");
 const distro = join(build, "distro/debian.erofs");
 const stateBin = join(build, "gl/kwgl-state-aarch64");
 const primeBin = join(out, "prime");
@@ -187,18 +238,18 @@ if (!existsSync(join(root, "dist/web.mjs")) || !existsSync(join(root, "dist/virg
 	console.error("no dist/web.mjs or dist/virgl.wasm (pnpm build)");
 	process.exit(2);
 }
-step("the prepared disk", process.execPath, [join(here, "debian-disk.mjs"), "--out", disk]);
-if (!existsSync(stateBin)) step("kwgl-state for the guest", join(here, "build-guest-state.sh"), [stateBin]);
+step("the prepared disk", process.execPath, [join(here, "debian-disk.mjs"), "--out", disk, "--kernel", kernelFile, ...(cordial ? ["--cordial"] : [])]);
+if (!focused && !existsSync(stateBin)) step("kwgl-state for the guest", join(here, "build-guest-state.sh"), [stateBin]);
 if (drm && !existsSync(kernelFile)) {
 	console.error(`no ${kernelFile} (a bundle with kwvirtio; --kernel)`);
 	process.exit(2);
 }
-if (drm) step("test/gpu/prime.c for the guest", process.env.ZIG ?? "zig", ["cc", "-target", "aarch64-linux-musl", "-mcpu=generic", "-static", "-O2", "-s", "-o", primeBin, join(root, "test/gpu/prime.c")]);
-if (drm) step("test/gpu/window-image.c for the guest", join(here, "build-guest-state.sh"), [windowBin, join(root, "test/gpu/window-image.c")]);
-if (drm) step("test/gpu/int-attrib.c for the guest", join(here, "build-guest-state.sh"), [intAttribBin, join(root, "test/gpu/int-attrib.c")]);
-if (drm) step("test/gpu/msaa.c for the guest", join(here, "build-guest-state.sh"), [msaaBin, join(root, "test/gpu/msaa.c")]);
-if (drm) step("test/gpu/feedback.c for the guest", join(here, "build-guest-state.sh"), [feedbackBin, join(root, "test/gpu/feedback.c")]);
-if (drm) step("test/gpu/kms-hotplug.c for the guest", process.env.ZIG ?? "zig", ["cc", "-target", "aarch64-linux-musl", "-mcpu=generic", "-static", "-O2", "-s", "-o", join(out, "kms-hotplug"), join(root, "test/gpu/kms-hotplug.c")]);
+if (drm && !focused) step("test/gpu/prime.c for the guest", process.env.ZIG ?? "zig", ["cc", "-target", "aarch64-linux-musl", "-mcpu=generic", "-static", "-O2", "-s", "-o", primeBin, join(root, "test/gpu/prime.c")]);
+if (drm && !focused) step("test/gpu/window-image.c for the guest", join(here, "build-guest-state.sh"), [windowBin, join(root, "test/gpu/window-image.c")]);
+if (drm && !focused) step("test/gpu/int-attrib.c for the guest", join(here, "build-guest-state.sh"), [intAttribBin, join(root, "test/gpu/int-attrib.c")]);
+if (drm && !focused) step("test/gpu/msaa.c for the guest", join(here, "build-guest-state.sh"), [msaaBin, join(root, "test/gpu/msaa.c")]);
+if (drm && !focused) step("test/gpu/feedback.c for the guest", join(here, "build-guest-state.sh"), [feedbackBin, join(root, "test/gpu/feedback.c")]);
+if (drm && !focused) step("test/gpu/kms-hotplug.c for the guest", process.env.ZIG ?? "zig", ["cc", "-target", "aarch64-linux-musl", "-mcpu=generic", "-static", "-O2", "-s", "-o", join(out, "kms-hotplug"), join(root, "test/gpu/kms-hotplug.c")]);
 if (drm && (has("--fail") || has("--lose"))) step("test/gpu/kms-dumb.c for the guest", process.env.ZIG ?? "zig", ["cc", "-target", "aarch64-linux-musl", "-mcpu=generic", "-static", "-O2", "-s", "-o", kmsDumbBin, join(root, "test/gpu/kms-dumb.c")]);
 
 const types = { ".html": "text/html", ".mjs": "text/javascript", ".js": "text/javascript", ".wasm": "application/wasm" };
@@ -234,9 +285,17 @@ function sendFile(req, res, file, type) {
 	else createReadStream(file, { start, end }).pipe(res);
 }
 
+const previewHost = live && process.env.CODEX_PREVIEW_HOST;
 const server = createServer(async (req, res) => {
+	if ((req.headers.host !== "127.0.0.1:" + server.address().port && req.headers.host !== previewHost) ||
+		(req.method === "POST" && req.headers.origin !== "http://" + req.headers.host)) {
+		res.writeHead(403).end();
+		return;
+	}
 	const url = new URL(req.url, "http://x");
 	const p = decodeURIComponent(url.pathname);
+	if (live && p === "/") return res.writeHead(302, { location: "/test/drm.html?" + query }).end();
+	if (live && req.method === "POST") return res.writeHead(405).end();
 	if (req.method === "POST") {
 		const chunks = [];
 		for await (const c of req) chunks.push(c);
@@ -250,6 +309,14 @@ const server = createServer(async (req, res) => {
 		else if (p === "/result") resolveResult(body.toString());
 		return;
 	}
+	if (settings && p === "/img/enginesettings.json" && req.headers["sec-fetch-site"] === "same-origin") {
+		res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" }).end(settings);
+		return;
+	}
+	if (translator && p === "/img/box64" && req.headers["sec-fetch-site"] === "same-origin")
+		return sendFile(req, res, translator, "application/octet-stream");
+	if (play && p === "/img/client.apk" && req.headers["sec-fetch-site"] === "same-origin")
+		return sendFile(req, res, apk, "application/octet-stream");
 	if (p === "/img/debian.erofs") return sendFile(req, res, distro, "application/octet-stream");
 	if (p === "/img/debian-gl.img") return sendFile(req, res, disk, "application/octet-stream");
 	if (p === "/img/unkernel.wasm" && drm) return sendFile(req, res, kernelFile, "application/wasm");
@@ -275,13 +342,38 @@ const server = createServer(async (req, res) => {
 	res.writeHead(404);
 	res.end();
 });
-await new Promise((r) => server.listen(0, "127.0.0.1", r));
+if (network) {
+	// Use the same dependency and limits as wisp-server/src/index.mjs.
+	const requireWisp = createRequire(join(root, "wisp-server/package.json"));
+	const { server: wisp } = requireWisp("@mercuryworkshop/wisp-js/server");
+	Object.assign(wisp.options, {
+		allow_private_ips: false, allow_loopback_ips: false,
+		stream_limit_per_host: 64, stream_limit_total: 256,
+	});
+	server.on("upgrade", (req, socket, head) => {
+		const host = previewHost || "127.0.0.1:" + server.address().port;
+		if (req.url !== "/wisp/" || req.headers.host !== host || req.headers.origin !== (previewHost ? "https://" : "http://") + host) {
+			socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+			return;
+		}
+		wisp.routeRequest(req, socket, head);
+	});
+}
+await new Promise((r) => server.listen(previewHost ? 3000 : 0, previewHost ? "0.0.0.0" : "127.0.0.1", r));
 const query = new URLSearchParams();
 if (has("--worker")) query.set("worker", "1");
 for (const k of ["size", "resize", "scenes", "skip", "cmd", "glfail"]) if (opt(`--${k}`)) query.set(k, opt(`--${k}`));
 if (has("--eager")) query.set("eager", "1");
 if (has("--snapshot")) query.set("snap", "1");
 if (has("--lose")) query.set("lose", "1");
+if (chromeHardware) query.set("chromeHardware", "1");
+if (network) query.set("network", "1");
+if (translator) query.set("translator", translatorHash);
+if (live) query.set("live", "1");
+if (play) query.set("play", "1");
+if (probe) query.set("probe", "1");
+if (cordial) query.set("cordial", "1");
+if (focused) query.set("focused", "1");
 if (wayland) query.set("wayland", "1");
 if (opt("--gl-delay")) query.set("glmodule", "/slow/virgl.mjs");
 if (has("--fail")) {
@@ -291,9 +383,15 @@ if (has("--fail")) {
 const url = `http://127.0.0.1:${server.address().port}/test/${drm ? "drm" : "unkernel"}.html?${query}`;
 console.log(`== ${url}\n   output in ${out}`);
 
+if (live) {
+	console.log("Open this loopback URL in a local browser. Stop with Ctrl+C.");
+	await new Promise(resolve => process.once("SIGINT", resolve));
+	server.close();
+	process.exit(0);
+}
 const t0 = Date.now();
 // The WebGL2 here: ANGLE on SwiftShader; --gl-flags replaces these (e.g. "--use-angle=vulkan" or "" on a host with a GPU).
-const glFlags = opt("--gl-flags", "--use-angle=swiftshader --enable-unsafe-swiftshader").split(" ").filter(Boolean);
+const glFlags = opt("--gl-flags", chromeHardware ? "--enable-gpu --disable-software-rasterizer" : "--use-angle=swiftshader --enable-unsafe-swiftshader").split(" ").filter(Boolean);
 const chrome = spawn(browser, [
 	"--no-sandbox", "--headless", ...glFlags,
 	"--no-first-run", "--disable-gpu-sandbox", `--user-data-dir=${join(out, "chromium-profile")}`,
@@ -377,14 +475,31 @@ if (res.steps.state) {
 /** The --drm steps (drm-page.js). */
 function judgeDrm(res) {
 	console.log(`renderer: ${res.renderer ?? `none (gl.ready rejected: ${res.readyError})`} (booted ${res.bootS} s, gl ready ${res.readyS} s after the page started; option ${JSON.stringify(res.glOption)})`);
+	if (focused && !res.wayland) return report("Wayland diagnostics", false, "missing result");
 	if (res.wayland) {
 		const w = res.wayland;
-		report("Wayland EGL window surface", !!w.ok, `globals ${JSON.stringify(w.globals)}, windows ${w.simpleEgl?.peakWindows}, animated frames ${new Set((w.simpleEgl?.samples || []).map((s) => s.checksum)).size}, GPU buffers ${w.gpuResolved}/${w.gpuCommits}`);
-		report("Wayland subsurfaces", (w.subsurfaces?.peakSubSurfaceCount || 0) > 0, `${w.subsurfaces?.peakSubSurfaceCount || 0} wl_subsurface objects observed; client exit ${w.subsurfaces?.exitCode}`);
+		if (cordial) {
+			const c = w.cordial;
+			console.log(w.architecture, c.log);
+			report("x86-64 Cordial via Box64", w.box64, w.architecture);
+			if (play) {
+				console.log(c.session);
+				report("Android engine load", c.engineLoaded, `observed EGL swaps ${c.swaps}`);
+				return report("Cordial game surface", w.ok, `exit ${c.exitCode}, windows ${c.peakWindows}, children ${c.peakChildren}, GPU resolves ${c.resolved}`);
+			}
+			if (probe) return report("Cordial runtime GLES readback", w.ok, "isolated probe, runner exit " + c.exitCode);
+			report("Cordial keyboard and pointer", c.keyReceived && c.pointerReceived, `Tab ${c.keyReceived}, motion ${c.pointerReceived}`);
+			console.log("Launcher audio", res.launcherAudio, "Separate OSS tone", res.audioProbe);
+			return report("Cordial launcher canvas", w.ok, `exit ${c.exitCode}, windows ${c.peakWindows}, GPU resolves ${c.resolved}, first paint ${c.firstPaintMs} ms`);
+		}
+		report("Wayland keyboard event", w.simpleEgl.keyReceived, "client wl_keyboard.key (KeyA)");
+		report("Wayland EGL window surface", !!w.ok, `globals ${JSON.stringify(w.globals)}, windows ${w.simpleEgl?.peakWindows}, animated frames ${new Set((w.simpleEgl?.samples || []).map((s) => s.checksum)).size}, GPU buffers ${w.simpleEgl.resolved}/${w.simpleEgl.requests}`);
+		report("Wayland subsurfaces", w.multiOk, `${w.subsurfaces?.peakSubSurfaceCount || 0} wl_subsurface objects observed; client exit ${w.subsurfaces?.exitCode}`);
 		if (w.simpleEgl?.log) console.log(`--- weston-simple-egl:\n${w.simpleEgl.log.trim()}`);
 		if (w.subsurfaces?.log) console.log(`--- weston-subsurfaces:\n${w.subsurfaces.log.trim()}`);
 		if (w.waylandInfo) console.log(`--- wayland-info globals:\n${w.waylandInfo.trim()}`);
 	}
+	if (focused) return;
 	const st = res.status, first = res.fetches?.[0];
 	console.log(`renderer status: at boot ${res.statusAtBoot?.state}, at gl.ready ${res.statusAtReady?.state}, at the end ${st?.state}` +
 		`${st?.startedAt != null ? `; load started ${(st.startedAt / 1000).toFixed(2)} s after the page started, took ${(st.loadMs / 1000).toFixed(2)} s` : ""}` +
