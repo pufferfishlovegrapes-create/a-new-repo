@@ -1,8 +1,16 @@
 {
   "name": "Cordial on Unkernel",
   "image": "mcr.microsoft.com/devcontainers/javascript-node:5.2.7-24-bookworm",
-  "updateContentCommand": "bash .devcontainer/prepare-cordial.sh",
-  "waitFor": "updateContentCommand",
+  "updateContentCommand": [
+    "bash",
+    "-o",
+    "pipefail",
+    "-c",
+    "bash .devcontainer/prepare-cordial.sh 2>&1 | tee /tmp/cordial-prepare.log"
+  ],
+  "waitFor": "onCreateCommand",
   "postStartCommand": "nohup ./start-cordial.sh > /tmp/cordial-start.log 2>&1 < /dev/null &",
-  "forwardPorts": [8080]
+  "forwardPorts": [
+    8080
+  ]
 }
