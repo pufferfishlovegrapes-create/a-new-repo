@@ -33,7 +33,14 @@ if [[ ! -s web/node_modules/wland/dist/headless.mjs ]]; then
     tar xzf "$tmp/download" --strip-components=1 -C web/node_modules/wland
 fi
 if ! (cd wisp-server && node -e 'require("@mercuryworkshop/wisp-js/server")') 2>/dev/null; then
-    npm install --prefix wisp-server --workspaces=false --omit=dev --no-package-lock
+    npm_cmd=(npm)
+    if ! command -v npm >/dev/null; then
+        download https://registry.npmjs.org/npm/-/npm-11.6.2.tgz 585f95094ee5cb2788ee11d90f2a518a7c9ef6e083fa141d0b63ca3383675a20
+        mkdir "$tmp/npm"
+        tar xzf "$tmp/download" --strip-components=1 -C "$tmp/npm"
+        npm_cmd=(node "$tmp/npm/bin/npm-cli.js")
+    fi
+    "${npm_cmd[@]}" install --prefix wisp-server --workspaces=false --omit=dev --no-package-lock
 fi
 translator=${CORDIAL_BOX64:-$build/gl/cordial-box64}
 if [[ ! -s "$translator" ]]; then
