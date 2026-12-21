@@ -34,9 +34,12 @@ echo 'f397c6062abec4157b98c38610b5136b5a6ab8bd5b423e4c8842c9b5cb36dc6d  source.t
 mkdir src
 tar -xf source.tar.xz -C src --strip-components=1
 patch -d src -p1 --batch --forward < "$here/box64-dladdr.patch"
+mkdir -p src/src/wrapped/generated
 cmake -S src -B out -G "$generator" -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
     -DCMAKE_C_COMPILER="$cc" -DCMAKE_ASM_COMPILER="$cc" -DARM64=ON -DNOGIT=ON \
     -DHAVE_TRACE=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS_RELEASE="-O1 -DNDEBUG" "$@"
+# Make exposes the wrapper outputs through two targets. Generate them once first.
+cmake --build out --target functions_list -j 1
 cmake --build out --target box64 -j "${JOBS:-2}"
 if [[ -n "$install_to" ]]; then install -m 755 out/box64 "$install_to"; fi
 echo "export CORDIAL_BOX64=$build/out/box64"
