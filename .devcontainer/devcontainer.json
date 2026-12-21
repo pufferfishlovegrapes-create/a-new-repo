@@ -1,6 +1,6 @@
 {
   "name": "Cordial on Unkernel",
-  "image": "mcr.microsoft.com/devcontainers/javascript-node:1-24-bookworm",
+  "image": "mcr.microsoft.com/devcontainers/javascript-node:5.2.7-24-bookworm",
   "updateContentCommand": "bash .devcontainer/prepare-cordial.sh",
   "waitFor": "updateContentCommand",
   "postStartCommand": "nohup ./start-cordial.sh > /tmp/cordial-start.log 2>&1 < /dev/null &",
