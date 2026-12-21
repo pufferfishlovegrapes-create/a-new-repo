@@ -386,7 +386,7 @@ const url = `http://127.0.0.1:${server.address().port}/test/${drm ? "drm" : "unk
 console.log(`== ${url}\n   output in ${out}`);
 
 if (live) {
-	console.log("Open this loopback URL in a local browser. Stop with Ctrl+C.");
+	console.log(previewHost ? "Open https://" + previewHost + "/ in Google Chrome. Stop with Ctrl+C." : "Open this loopback URL in a local browser. Stop with Ctrl+C.");
 	await new Promise(resolve => process.once("SIGINT", resolve));
 	server.close();
 	process.exit(0);
