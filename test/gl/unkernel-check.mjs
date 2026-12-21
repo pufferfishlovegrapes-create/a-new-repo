@@ -261,7 +261,11 @@ writeFileSync(consoleLog, "");
 
 // A file with Range support (one range; HttpBase asks for nothing else).
 function sendFile(req, res, file, type) {
-	const st = statSync(file);
+	const st = statSync(file, { throwIfNoEntry: false });
+	if (!st?.isFile()) {
+		res.writeHead(404).end();
+		return;
+	}
 	const etag = `"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
 	const h = { "content-type": type, "accept-ranges": "bytes", etag, "cache-control": "no-cache" };
 	const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || "");
@@ -281,7 +285,7 @@ function sendFile(req, res, file, type) {
 	}
 	h["content-length"] = String(end - start + 1);
 	res.writeHead(status, h);
-	if (req.method === "HEAD") res.end();
+	if (req.method === "HEAD" || st.size === 0) res.end();
 	else createReadStream(file, { start, end }).pipe(res);
 }
 
