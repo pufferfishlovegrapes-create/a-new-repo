@@ -23,8 +23,13 @@ import { createKernel, createAudioOut } from "/dist/web.mjs";
 const q = new URLSearchParams(location.search);
 if (q.has("live")) {
 	document.title = "Cordial · Unkernel";
-	document.body.innerHTML = `<header><strong>Cordial</strong><span id="status">Booting Debian…</span><button id="audio">Enable audio</button></header>
+	document.body.innerHTML = `<header><strong>Cordial</strong><span id="status">Booting Debian…</span><button id="audio">Enable audio</button><button id="fullscreen">Fullscreen</button></header>
 		<main id="desktop"></main><details id="details"><summary>Session log</summary><pre id="log"></pre></details>`;
+}
+if (q.has("live")) {
+	const desktop = document.getElementById("desktop");
+	document.getElementById("fullscreen").onclick = () => desktop.requestFullscreen()
+		.catch(error => log("Fullscreen: " + error.message));
 }
 const skip = new Set((q.get("skip") || "").split(",").filter(Boolean));
 const size = q.get("size") || "640x480";
@@ -114,7 +119,7 @@ function cordialCommand(trace) {
 		if (play) options.push("CORDIAL_COUNT_GL=1", "CORDIAL_SWAP_TIMES=1");
 		else options.push("WAYLAND_DEBUG=client");
 	}
-	return ["env", ...options, "dbus-run-session", "--", "/usr/bin/box64", "/usr/bin/cordial-shell", ...(play ? ["--play"] : [])];
+	return ["env", ...options, "dbus-run-session", "--", "/usr/bin/box64", "/usr/bin/cordial-shell", ...(play ? ["--play"] : []), ...(play && q.has("live") ? ["--fullscreen"] : [])];
 }
 
 async function waylandEglStep(vm, result) {
@@ -441,7 +446,8 @@ async function main() {
 		vmOpts.net = { kind: "net", backend: { kind: "wisp", servers: [(location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/wisp/"] } };
 	}
 	// Chromium can reject the first localhost fetch before it reaches the server.
-	if (q.has("focused")) {
+	async function loadKernel() {
+		if (!q.has("focused")) return;
 		const check = () => fetch(vmOpts.kernel);
 		const response = await check().catch(async (error) => {
 			log("retrying kernel download: " + error);
@@ -451,7 +457,8 @@ async function main() {
 		if (!response.ok) throw new Error("kernel GET: " + response.status);
 		vmOpts.kernel = await response.arrayBuffer();
 	}
-	if (q.has("play")) {
+	async function loadApk() {
+		if (!q.has("play")) return;
 		let source;
 		if (q.has("pickApk")) {
 			const label = document.createElement("label");
@@ -481,6 +488,7 @@ async function main() {
 		}
 		vmOpts.mounts = { "/mnt/cordial": { fs: { "base.apk": new Uint8Array(await source.arrayBuffer()) }, readOnly: true } };
 	}
+	await Promise.all([loadKernel(), loadApk()]);
 	const vm = await createKernel(vmOpts);
 	vm.onOutput((b) => (consoleBuf += new TextDecoder().decode(b)));
 	const shown = q.has("live") ? null : display(vm);
@@ -521,15 +529,16 @@ async function main() {
 		const route = await run("network", "cat /proc/net/route", { user: "user" });
 		if (route.exitCode !== 0 || !/^\S+\s+00000000\s/m.test(route.stdout)) throw new Error("No guest default route");
 		// Exercise DNS, TCP and TLS from the guest over its configured Wisp backend.
-		const probe = await run("Roblox HTTPS via Wisp", `file=$(mktemp)
+		const checkWisp = run("Roblox HTTPS via Wisp", `file=$(mktemp)
 trap 'rm -f "$file"' EXIT
 timeout 20 /usr/lib/apt/apt-helper -o Acquire::Retries=0 download-file https://users.roblox.com/v1/users/1 "$file.tmp"
 rc=$?
 if [ "$rc" = 0 ]; then grep -Eq '"id"[[:space:]]*:[[:space:]]*1([,}])' "$file.tmp"; rc=$?; fi
 rm -f "$file.tmp"
 exit "$rc"`, { user: "user" });
-		log(probe.exitCode === 0 ? "Wisp: guest received Roblox user 1 over HTTPS" :
-			"Wisp: guest HTTPS probe failed: " + (probe.stderr || probe.stdout || "exit " + probe.exitCode).slice(-600));
+		const reportWisp = checkWisp.then(probe => log(probe.exitCode === 0 ? "Wisp: guest received Roblox user 1 over HTTPS" :
+			"Wisp: guest HTTPS probe failed: " + (probe.stderr || probe.stdout || "exit " + probe.exitCode).slice(-600))).catch(error => log("Wisp probe: " + error.message));
+		if (!q.has("live")) await reportWisp;
 	}
 	if (q.has("play") && q.has("network")) {
 		const doc = await fetch("/img/enginesettings.json");
