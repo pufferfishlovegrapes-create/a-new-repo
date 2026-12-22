@@ -520,6 +520,16 @@ async function main() {
 	if (q.has("cordial") && q.has("network")) {
 		const route = await run("network", "cat /proc/net/route", { user: "user" });
 		if (route.exitCode !== 0 || !/^\S+\s+00000000\s/m.test(route.stdout)) throw new Error("No guest default route");
+		// Exercise DNS, TCP and TLS from the guest over its configured Wisp backend.
+		const probe = await run("Roblox HTTPS via Wisp", `file=$(mktemp)
+trap 'rm -f "$file"' EXIT
+timeout 20 /usr/lib/apt/apt-helper -o Acquire::Retries=0 download-file https://users.roblox.com/v1/users/1 "$file.tmp"
+rc=$?
+if [ "$rc" = 0 ]; then grep -Eq '"id"[[:space:]]*:[[:space:]]*1([,}])' "$file.tmp"; rc=$?; fi
+rm -f "$file.tmp"
+exit "$rc"`, { user: "user" });
+		log(probe.exitCode === 0 ? "Wisp: guest received Roblox user 1 over HTTPS" :
+			"Wisp: guest HTTPS probe failed: " + (probe.stderr || probe.stdout || "exit " + probe.exitCode).slice(-600));
 	}
 	if (q.has("play") && q.has("network")) {
 		const doc = await fetch("/img/enginesettings.json");
