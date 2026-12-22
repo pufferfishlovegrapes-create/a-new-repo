@@ -361,7 +361,11 @@ if (network) {
 	});
 	server.on("upgrade", (req, socket, head) => {
 		const host = previewHost || "127.0.0.1:" + server.address().port;
-		if (req.url !== "/wisp/" || !acceptsHost(req.headers.host) || req.headers.origin !== (previewHost ? "https://" : "http://") + host) {
+		const pathOK = req.url === "/wisp/";
+		const hostOK = acceptsHost(req.headers.host);
+		const originOK = req.headers.origin === (previewHost ? "https://" : "http://") + host;
+		console.log(`[wisp] upgrade path=${pathOK} host=${!!hostOK} origin=${originOK}`);
+		if (!pathOK || !hostOK || !originOK) {
 			socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
 			return;
 		}
