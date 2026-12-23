@@ -360,10 +360,14 @@ if (network) {
 		stream_limit_per_host: 64, stream_limit_total: 256,
 	});
 	server.on("upgrade", (req, socket, head) => {
-		const host = previewHost || "127.0.0.1:" + server.address().port;
+		const host = req.headers.host;
 		const pathOK = req.url === "/wisp/";
 		const hostOK = acceptsHost(req.headers.host);
-		const originOK = req.headers.origin === (previewHost ? "https://" : "http://") + host;
+		// Forwarders may preserve the public Host or rewrite it to loopback.
+		const origin = req.headers.origin;
+		const originOK = (previewHost && origin === "https://" + previewHost) ||
+			((host === "127.0.0.1:" + server.address().port || host === "localhost:" + server.address().port) &&
+				origin === "http://" + host);
 		console.log(`[wisp] upgrade path=${pathOK} host=${!!hostOK} origin=${originOK}`);
 		if (!pathOK || !hostOK || !originOK) {
 			socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
