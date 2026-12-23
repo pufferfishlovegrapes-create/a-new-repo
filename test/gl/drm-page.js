@@ -232,25 +232,35 @@ async function waylandEglStep(vm, result) {
 		const details = document.getElementById("details");
 		const sessionLog = document.createElement("pre");
 		details.append(sessionLog);
+		let pendingLog = "", flushTimer, startupFailed = false;
+		const flushLog = () => {
+			flushTimer = undefined;
+			sessionLog.textContent = pendingLog;
+			const text = pendingLog;
+			if (startupFailed) {
+				label.textContent = "Engine startup failed";
+				details.open = true;
+			} else if (wl.windows().length) label.textContent = wl.windows()[0].title || "Cordial";
+			else if (text.includes("JNI_OnLoad returned")) label.textContent = "Creating the game window…";
+			else if (text.includes("loading libroblox.so")) label.textContent = "Loading the Roblox engine…";
+		};
 		const drain = async (stream) => {
 			for await (const chunk of stream.pipeThrough(new TextDecoderStream())) {
-				const text = (sessionLog.textContent + chunk).slice(-16384);
-				sessionLog.textContent = text;
-				if (/RBXCRASH|LOAD FAILED|the game signal:/.test(text)) {
-					label.textContent = "Engine startup failed";
-					details.open = true;
-				} else if (wl.windows().length) label.textContent = wl.windows()[0].title || "Cordial";
-				else if (text.includes("JNI_OnLoad returned")) label.textContent = "Creating the game window…";
-				else if (text.includes("loading libroblox.so")) label.textContent = "Loading the Roblox engine…";
+				startupFailed ||= /RBXCRASH|LOAD FAILED|the game signal:/.test(pendingLog.slice(-16) + chunk);
+				pendingLog = (pendingLog + chunk).slice(-16384);
+				if (flushTimer === undefined) flushTimer = setTimeout(flushLog, 150);
 			}
 		};
 		try {
 			const proc = await vm.spawn("/usr/lib/kw/bin/wland", cordialCommand(false), { user: "user", pty: false });
 			await proc.stdin.close();
 			const [end] = await Promise.all([proc.ended, drain(proc.stdout), drain(proc.stderr)]);
+			clearTimeout(flushTimer);
+			flushLog();
 			label.textContent = "Cordial exited (" + (end.code ?? end.signal ?? end.type) + ")";
 			details.open = true;
 		} finally {
+			clearTimeout(flushTimer);
 			wl.dispose();
 		}
 		return;
