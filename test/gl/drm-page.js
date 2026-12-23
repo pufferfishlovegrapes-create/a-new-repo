@@ -201,7 +201,13 @@ async function waylandEglStep(vm, result) {
 				opaque: ref.format === 0x34325258 || ref.format === 0x34324258,
 				flipY: (ref.flags & 1) !== 0,
 			});
-			if (q.has("live")) return bitmap;
+			if (q.has("live")) {
+				const record = image => {
+					if (image && ++out.gpuResolved <= 3) log("Game GPU buffer " + out.gpuResolved + " ready for presentation");
+					return image;
+				};
+				return bitmap && typeof bitmap.then === "function" ? bitmap.then(record) : record(bitmap);
+			}
 			return bitmap && typeof bitmap.then === "function" ? bitmap.then(finish) : finish(bitmap);
 		},
 	};
@@ -455,7 +461,7 @@ async function main() {
 			return check();
 		});
 		if (!response.ok) throw new Error("kernel GET: " + response.status);
-		vmOpts.kernel = await response.arrayBuffer();
+		vmOpts.kernel = await WebAssembly.compileStreaming(response);
 	}
 	async function loadApk() {
 		if (!q.has("play")) return;
