@@ -419,6 +419,27 @@ test "$(od -An -tu2 -j18 -N2 /usr/bin/cordial-shell | tr -d ' ')" = 62
 	}));
 }
 
+async function checkWispHandshake(url) {
+	const socket = new WebSocket(url);
+	socket.binaryType = "arraybuffer";
+	try {
+		await new Promise((resolve, reject) => {
+			const fail = () => reject(new Error("Wisp connection failed. Check the launcher terminal for [wisp] upgrade, then reload this page to retry."));
+			const timer = setTimeout(fail, 10000);
+			socket.onclose = socket.onerror = () => { clearTimeout(timer); fail(); };
+			socket.onmessage = ({ data }) => {
+				clearTimeout(timer);
+				if (!(data instanceof ArrayBuffer) || data.byteLength < 9) return fail();
+				const packet = new DataView(data);
+				if (packet.getUint8(0) !== 3 || packet.getUint32(1, true) !== 0) return fail();
+				resolve();
+			};
+		});
+	} finally {
+		socket.close();
+	}
+}
+
 async function main() {
 	if (q.has("chromeHardware")) {
 		const brands = navigator.userAgentData?.brands ?? [];
@@ -467,7 +488,14 @@ async function main() {
 		log,
 	};
 	if (q.has("cordial") && q.has("network")) {
-		vmOpts.net = { kind: "net", backend: { kind: "wisp", servers: [(location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/wisp/"] } };
+		const url = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/wisp/";
+		vmOpts.net = { kind: "net", backend: { kind: "wisp", servers: [url] } };
+		if (q.has("live")) {
+			document.getElementById("status").textContent = "Checking Wisp connection…";
+			await checkWispHandshake(url);
+			log("Wisp handshake succeeded");
+			document.getElementById("status").textContent = q.has("pickApk") ? "Waiting for APK" : "Booting Debian…";
+		}
 	}
 	// Chromium can reject the first localhost fetch before it reaches the server.
 	async function loadKernel() {
