@@ -413,7 +413,15 @@ async function main() {
 	if (q.has("chromeHardware")) {
 		const brands = navigator.userAgentData?.brands ?? [];
 		if (!brands.some(b => b.brand === "Google Chrome")) throw new Error("Open the Cordial test in Google Chrome");
-		const gl = document.createElement("canvas").getContext("webgl2", { failIfMajorPerformanceCaveat: true });
+		// The pinned SDK asks for high-performance on its OffscreenCanvas.
+		// Apply Cordial's policy to WebGL2 contexts created in this page realm.
+		const preferIntegrated = attrs => ({ ...attrs, powerPreference: "low-power", failIfMajorPerformanceCaveat: true });
+		const getContext = OffscreenCanvas.prototype.getContext;
+		OffscreenCanvas.prototype.getContext = function(type, ...args) {
+			if (type === "webgl2") return getContext.call(this, type, preferIntegrated(args[0]));
+			return getContext.call(this, type, ...args);
+		};
+		const gl = document.createElement("canvas").getContext("webgl2", preferIntegrated());
 		const ext = gl?.getExtension("WEBGL_debug_renderer_info");
 		const renderer = ext && gl.getParameter(ext.UNMASKED_RENDERER_WEBGL);
 		if (!renderer || /swiftshader|llvmpipe|softpipe|software|lavapipe|basic render driver/i.test(renderer))
